@@ -414,4 +414,109 @@ describe('EsriWaybackControl', () => {
       vi.useRealTimers();
     }
   });
+
+  describe('acquisition dates', () => {
+    // Release 102 is the newest release but shows the oldest imagery.
+    const dates: Record<number, number> = {
+      102: Date.UTC(2018, 2, 4),
+      90: Date.UTC(2021, 6, 9),
+      80: Date.UTC(2019, 10, 1),
+    };
+    const changed = [releases[0], createRelease(90, '2022-03-16'), releases[1]];
+    const metadataFor = (date: number) => ({
+      date,
+      provider: 'Maxar',
+      source: 'WV03',
+      resolution: 0.3,
+      accuracy: 5,
+    });
+    const text = (selector: string) => document.querySelector(selector)?.textContent;
+    const slider = () => document.querySelector<HTMLInputElement>('.esri-wayback-range')!;
+
+    async function setup() {
+      vi.mocked(getWaybackItems).mockResolvedValue(changed);
+      vi.mocked(getWaybackItemsWithLocalChanges).mockResolvedValue(changed);
+      const fakeMap = createFakeMap();
+      const control = new EsriWaybackControl({ collapsed: false, localChangesOnly: true });
+      document.body.appendChild(control.onAdd(fakeMap.map));
+      await waitFor(() => expect(control.getState().localChanges?.length).toBe(3));
+      return { control, fakeMap };
+    }
+
+    it('labels and sorts the timeline by acquisition date', async () => {
+      vi.mocked(getMetadata).mockImplementation(async (_p, _z, num) => metadataFor(dates[num]));
+      const { control } = await setup();
+      await waitFor(() => expect(text('.esri-wayback-label')).toBe('Acquisition timeline'));
+
+      expect(text('.esri-wayback-slider-endpoints')).toBe('2018-03-042021-07-09');
+      expect(text('.esri-wayback-summary')).toContain('2018-03-04');
+      expect(text('.esri-wayback-summary')).toContain('Released 2024-01-15');
+      // The newest release keeps the selection but moves to the oldest position.
+      expect(control.getState().selectedRelease?.releaseNum).toBe(102);
+      expect(slider().value).toBe('0');
+
+      fireEvent.click(document.querySelector('[aria-label="Newer release"]')!);
+      expect(control.getState().selectedRelease?.releaseNum).toBe(80);
+    });
+
+    it('keeps release order until every date has settled', async () => {
+      let finish!: () => void;
+      const gate = new Promise<void>((resolve) => (finish = resolve));
+      vi.mocked(getMetadata).mockImplementation(async (_p, _z, num) => {
+        if (num === 80) await gate;
+        return metadataFor(dates[num]);
+      });
+      const { control } = await setup();
+      await waitFor(() => expect(text('.esri-wayback-summary')).toContain('2018-03-04'));
+
+      expect(vi.mocked(getMetadata).mock.calls[0][2]).toBe(102);
+      expect(text('.esri-wayback-label')).toBe('Release timeline');
+      expect(document.body.textContent).toContain('Looking up acquisition dates...');
+
+      // A drag in progress keeps its slider, and selects from the order it shows.
+      const dragged = slider();
+      fireEvent.pointerDown(dragged);
+      finish();
+      await waitFor(() => expect(control.getState().acquisitionDatesLoading).toBe(false));
+      expect(slider()).toBe(dragged);
+      fireEvent.change(dragged, { target: { value: '1' } });
+      expect(control.getState().selectedRelease?.releaseNum).toBe(90);
+      expect(text('.esri-wayback-label')).toBe('Acquisition timeline');
+    });
+
+    it('falls back to the release date when a lookup fails, and retries it', async () => {
+      vi.mocked(getMetadata).mockImplementation(async (_p, _z, num) => {
+        if (num === 102) throw new Error('unavailable');
+        return metadataFor(dates[num]);
+      });
+      const { control } = await setup();
+      await waitFor(() => expect(text('.esri-wayback-label')).toBe('Acquisition timeline'));
+
+      expect(text('.esri-wayback-slider-endpoints')).toBe('2019-11-012024-01-15 (released)');
+      expect(control.getState().error).toBeNull();
+
+      // Turning the filter off and on reuses the known dates.
+      vi.mocked(getMetadata).mockClear();
+      control.setLocalChangesOnly(false);
+      expect(control.getState().acquisitionDates).toEqual({});
+      expect(text('.esri-wayback-label')).toBe('Release timeline');
+      control.setLocalChangesOnly(true);
+      await waitFor(() => expect(text('.esri-wayback-label')).toBe('Acquisition timeline'));
+      expect(vi.mocked(getMetadata).mock.calls.map((call) => call[2])).toEqual([102]);
+    });
+
+    it('drops dates that arrive after the location changed', async () => {
+      const resolvers: Array<(value: ReturnType<typeof metadataFor>) => void> = [];
+      vi.mocked(getMetadata).mockImplementation(
+        () => new Promise((resolve) => resolvers.push(resolve)),
+      );
+      const { control } = await setup();
+      await waitFor(() => expect(resolvers.length).toBe(3));
+      control.setLocalChangesOnly(false);
+      resolvers.forEach((resolve) => resolve(metadataFor(dates[80])));
+      await new Promise((resolve) => setTimeout(resolve));
+
+      expect(control.getState().acquisitionDates).toEqual({});
+    });
+  });
 });

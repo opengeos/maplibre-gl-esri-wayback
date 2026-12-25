@@ -17,6 +17,8 @@ const DEFAULT_STATE: EsriWaybackState = {
   localChangesLoading: false,
   localChanges: null,
   localChangesPoint: null,
+  acquisitionDates: {},
+  acquisitionDatesLoading: false,
 };
 
 export interface UseEsriWaybackStateReturn {

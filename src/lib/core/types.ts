@@ -145,6 +145,17 @@ export interface EsriWaybackState {
    * The map point used for the most recent change-detection query.
    */
   localChangesPoint: EsriWaybackPoint | null;
+  /**
+   * Imagery acquisition timestamps (ms, UTC) at `localChangesPoint`, keyed by
+   * release number. Filled in as lookups resolve; releases whose date is
+   * unknown are absent.
+   */
+  acquisitionDates: Record<number, number>;
+  /**
+   * Whether acquisition dates are still being looked up. The timeline is
+   * sorted by acquisition date once this is `false`.
+   */
+  acquisitionDatesLoading: boolean;
 }
 
 export interface EsriWaybackControlReactProps extends EsriWaybackControlOptions {

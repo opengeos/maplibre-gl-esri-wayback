@@ -11,6 +11,8 @@ import {
   restoreLayerVisibilities,
   toLayerIdPart,
   toMapLibreTileUrl,
+  formatAcquisitionDate,
+  formatWaybackDate,
 } from '../src/lib/core/wayback';
 import type { EsriWaybackRelease } from '../src/lib/core/types';
 
@@ -112,5 +114,22 @@ describe('wayback helpers', () => {
 
     expect(layers.get('imagery')?.visibility).toBe('visible');
     expect(layers.get('roads')?.visibility).toBe('visible');
+  });
+});
+
+describe('acquisition dates', () => {
+  // Midnight UTC is still the previous day in the Americas.
+  const midnightUtc = Date.UTC(2025, 9, 24);
+
+  it('formats the UTC day regardless of the local time zone', () => {
+    const previousTimeZone = process.env.TZ;
+    process.env.TZ = 'America/New_York';
+    try {
+      expect(formatAcquisitionDate(midnightUtc)).toBe('2025-10-24');
+      expect(formatWaybackDate(midnightUtc)).toBe('Oct 24, 2025');
+    } finally {
+      if (previousTimeZone === undefined) delete process.env.TZ;
+      else process.env.TZ = previousTimeZone;
+    }
   });
 });
