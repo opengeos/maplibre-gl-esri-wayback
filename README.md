@@ -168,7 +168,8 @@ newer release can even show older imagery. With `localChangesOnly` enabled, the
 control looks up when each version's imagery was acquired at the map center.
 The timeline stays in release order while the dates load, then switches to
 acquisition order. A version whose date is unknown keeps its release date,
-marked "(released)".
+marked "(released)". If no dates are
+known, the timeline stays in release order.
 
 Dates are for the map center, so other parts of the view may differ. They are
 available as `acquisitionDates` (UTC timestamps keyed by release number) and

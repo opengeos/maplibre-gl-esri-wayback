@@ -518,5 +518,28 @@ describe('EsriWaybackControl', () => {
 
       expect(control.getState().acquisitionDates).toEqual({});
     });
+
+    it.each([
+      ['the map starts moving', 'move'],
+      ['the control is removed', 'remove'],
+      ['setState turns the filter off', 'setState'],
+    ])('stops lookups when %s', async (_title, action) => {
+      const resolvers: Array<(value: ReturnType<typeof metadataFor>) => void> = [];
+      vi.mocked(getMetadata).mockImplementation(
+        () => new Promise((resolve) => resolvers.push(resolve)),
+      );
+      const { control, fakeMap } = await setup();
+      await waitFor(() => expect(resolvers.length).toBe(3));
+
+      if (action === 'move') fakeMap.emit('movestart', { lngLat: { lng: 0, lat: 0 } });
+      if (action === 'remove') control.onRemove();
+      if (action === 'setState') control.setState({ localChangesOnly: false });
+      resolvers.forEach((resolve) => resolve(metadataFor(dates[80])));
+      await new Promise((resolve) => setTimeout(resolve));
+
+      expect(control.getState().acquisitionDates).toEqual({});
+      // A move keeps the loading state until `moveend` starts the next lookup.
+      expect(control.getState().acquisitionDatesLoading).toBe(action === 'move');
+    });
   });
 });

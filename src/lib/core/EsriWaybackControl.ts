@@ -82,12 +82,14 @@ export class EsriWaybackControl implements IControl {
   private _mapResizeHandler: (() => void) | null = null;
   private _mapClickHandler: ((event: { lngLat: { lng: number; lat: number } }) => void) | null =
     null;
+  private _mapMoveStartHandler: (() => void) | null = null;
   private _mapMoveEndHandler: (() => void) | null = null;
   private _metadataRequestId = 0;
   private _localChangesRequestId = 0;
   private _localChangesAbort: AbortController | null = null;
   // `null` records a location where Esri has no acquisition date.
   private _acquisitionDateCache: globalThis.Map<string, number | null> = new globalThis.Map();
+  private _acquisitionRequestId = 0;
   private _sliderDragging = false;
 
   constructor(options?: Partial<EsriWaybackControlOptions>) {
@@ -152,6 +154,11 @@ export class EsriWaybackControl implements IControl {
       this._mapClickHandler = null;
     }
 
+    if (this._mapMoveStartHandler && this._map) {
+      this._map.off('movestart', this._mapMoveStartHandler);
+      this._mapMoveStartHandler = null;
+    }
+
     if (this._mapMoveEndHandler && this._map) {
       this._map.off('moveend', this._mapMoveEndHandler);
       this._mapMoveEndHandler = null;
@@ -160,6 +167,8 @@ export class EsriWaybackControl implements IControl {
     this._localChangesRequestId++;
     this._localChangesAbort?.abort();
     this._localChangesAbort = null;
+    this._acquisitionRequestId++;
+    this._state = { ...this._state, acquisitionDatesLoading: false };
 
     this._restoreBasemap();
     this._removeWaybackLayer();
@@ -194,6 +203,11 @@ export class EsriWaybackControl implements IControl {
       ...newState,
       releases: nextReleases,
     };
+
+    if (newState.localChangesOnly === false) {
+      this._acquisitionRequestId++;
+      this._state = { ...this._state, acquisitionDates: {}, acquisitionDatesLoading: false };
+    }
 
     if (selectedReleaseChanged) {
       this._applySelectedRelease();
@@ -374,6 +388,7 @@ export class EsriWaybackControl implements IControl {
       this._localChangesRequestId++;
       this._localChangesAbort?.abort();
       this._localChangesAbort = null;
+      this._acquisitionRequestId++;
       this._state = {
         ...this._state,
         localChanges: null,
@@ -398,6 +413,7 @@ export class EsriWaybackControl implements IControl {
     const zoom = Math.round(this._map.getZoom());
 
     const requestId = ++this._localChangesRequestId;
+    this._acquisitionRequestId++;
     this._localChangesAbort?.abort();
     const abortController = new AbortController();
     this._localChangesAbort = abortController;
@@ -435,7 +451,7 @@ export class EsriWaybackControl implements IControl {
         this._emit('releasechange');
       }
       this._emit('statechange');
-      void this._loadAcquisitionDates(localChanges, point, zoom, requestId);
+      void this._loadAcquisitionDates(localChanges, point, zoom);
     } catch (error) {
       if (requestId !== this._localChangesRequestId || abortController.signal.aborted) {
         return;
@@ -459,19 +475,18 @@ export class EsriWaybackControl implements IControl {
    * @param releases - Releases to look up.
    * @param point - Location to query.
    * @param zoom - Zoom level to query.
-   * @param requestId - Local-changes request these lookups belong to.
    */
   private async _loadAcquisitionDates(
     releases: EsriWaybackRelease[],
     point: EsriWaybackPoint,
     zoom: number,
-    requestId: number,
   ): Promise<void> {
     if (!releases.length) {
       return;
     }
 
-    const isCurrent = () => requestId === this._localChangesRequestId;
+    const requestId = ++this._acquisitionRequestId;
+    const isCurrent = () => requestId === this._acquisitionRequestId;
     // The selected release's date is the one on screen, so fetch it first, then
     // work back from the newest.
     const selectedNum = this._state.selectedRelease?.releaseNum;
@@ -1314,6 +1329,12 @@ export class EsriWaybackControl implements IControl {
       };
       this._map?.on('click', this._mapClickHandler);
     }
+
+    // Stop looking up dates for the old location right away; `moveend` starts over.
+    this._mapMoveStartHandler = () => {
+      this._acquisitionRequestId++;
+    };
+    this._map?.on('movestart', this._mapMoveStartHandler);
 
     this._mapMoveEndHandler = debounce(() => {
       if (this._state.localChangesOnly) {
