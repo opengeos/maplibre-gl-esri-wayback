@@ -24,6 +24,7 @@ export {
   DEFAULT_SOURCE_ID,
   PERSISTENT_LAYER_PREFIX,
   findReleaseByNumber,
+  formatAcquisitionDate,
   formatWaybackDate,
   getChronologicalWaybackItems,
   getFirstSymbolLayerId,
@@ -34,6 +35,7 @@ export {
   getReleaseSliderIndex,
   hideBaseLayers,
   restoreLayerVisibilities,
+  sortWaybackItemsByAcquisitionDate,
   toLayerIdPart,
   toMapLibreTileUrl,
 } from './lib/core/wayback';

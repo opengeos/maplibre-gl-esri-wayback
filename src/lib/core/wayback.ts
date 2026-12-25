@@ -59,6 +59,35 @@ export function getChronologicalWaybackItems(releases: WaybackItem[]): WaybackIt
   return [...releases].sort((a, b) => a.releaseDatetime - b.releaseDatetime);
 }
 
+/**
+ * Order releases by when their imagery was acquired, oldest first. Releases
+ * without a known acquisition date are placed by their release date, and ties
+ * keep release order.
+ *
+ * @param releases - Releases to order.
+ * @param acquisitionDates - Acquisition timestamps keyed by release number.
+ * @returns A new, sorted array.
+ */
+export function sortWaybackItemsByAcquisitionDate(
+  releases: WaybackItem[],
+  acquisitionDates: Record<number, number>,
+): WaybackItem[] {
+  const getTime = (release: WaybackItem) =>
+    acquisitionDates[release.releaseNum] ?? release.releaseDatetime;
+
+  return [...releases].sort(
+    (a, b) => getTime(a) - getTime(b) || a.releaseDatetime - b.releaseDatetime,
+  );
+}
+
+/**
+ * Format an acquisition timestamp as `YYYY-MM-DD`, matching release labels.
+ * Esri stores acquisition dates as midnight UTC, so the UTC day is the real one.
+ */
+export function formatAcquisitionDate(timestamp: number): string {
+  return new Date(timestamp).toISOString().slice(0, 10);
+}
+
 export function getReleaseSliderIndex(
   releases: WaybackItem[],
   selectedRelease: WaybackItem | null,
@@ -155,5 +184,7 @@ export function formatWaybackDate(timestamp: number | undefined): string {
     year: 'numeric',
     month: 'short',
     day: 'numeric',
+    // Esri stores acquisition dates as midnight UTC; local time can shift the day.
+    timeZone: 'UTC',
   }).format(new Date(timestamp));
 }

@@ -18,16 +18,16 @@ import {
   DEFAULT_LAYER_ID,
   DEFAULT_SOURCE_ID,
   findReleaseByNumber,
+  formatAcquisitionDate,
   formatWaybackDate,
   getChronologicalWaybackItems,
   getFirstSymbolLayerId,
   getHideableLayerIds,
   getPersistentWaybackLayerId,
   getPersistentWaybackSourceId,
-  getReleaseBySliderIndex,
-  getReleaseSliderIndex,
   hideBaseLayers,
   restoreLayerVisibilities,
+  sortWaybackItemsByAcquisitionDate,
   toMapLibreTileUrl,
   type LayerVisibilitySnapshot,
 } from './wayback';
@@ -51,6 +51,12 @@ const DEFAULT_OPTIONS: Required<Omit<EsriWaybackControlOptions, 'initialReleaseN
 };
 
 const LOCAL_CHANGES_REFRESH_DELAY = 400;
+
+// Esri answers each metadata query in roughly 1 to 8 seconds, so look dates up
+// a few at a time and give up on any that stall.
+const ACQUISITION_DATE_CONCURRENCY = 4;
+const ACQUISITION_DATE_TIMEOUT = 20000;
+const ACQUISITION_DATE_CACHE_LIMIT = 500;
 
 // Smallest height the expanded panel may shrink to on short maps before it
 // falls back to scrolling its content.
@@ -76,10 +82,15 @@ export class EsriWaybackControl implements IControl {
   private _mapResizeHandler: (() => void) | null = null;
   private _mapClickHandler: ((event: { lngLat: { lng: number; lat: number } }) => void) | null =
     null;
+  private _mapMoveStartHandler: (() => void) | null = null;
   private _mapMoveEndHandler: (() => void) | null = null;
   private _metadataRequestId = 0;
   private _localChangesRequestId = 0;
   private _localChangesAbort: AbortController | null = null;
+  // `null` records a location where Esri has no acquisition date.
+  private _acquisitionDateCache: globalThis.Map<string, number | null> = new globalThis.Map();
+  private _acquisitionRequestId = 0;
+  private _sliderDragging = false;
 
   constructor(options?: Partial<EsriWaybackControlOptions>) {
     this._options = { ...DEFAULT_OPTIONS, ...options };
@@ -99,6 +110,8 @@ export class EsriWaybackControl implements IControl {
       localChangesLoading: false,
       localChanges: null,
       localChangesPoint: null,
+      acquisitionDates: {},
+      acquisitionDatesLoading: false,
     };
   }
 
@@ -141,6 +154,11 @@ export class EsriWaybackControl implements IControl {
       this._mapClickHandler = null;
     }
 
+    if (this._mapMoveStartHandler && this._map) {
+      this._map.off('movestart', this._mapMoveStartHandler);
+      this._mapMoveStartHandler = null;
+    }
+
     if (this._mapMoveEndHandler && this._map) {
       this._map.off('moveend', this._mapMoveEndHandler);
       this._mapMoveEndHandler = null;
@@ -149,6 +167,8 @@ export class EsriWaybackControl implements IControl {
     this._localChangesRequestId++;
     this._localChangesAbort?.abort();
     this._localChangesAbort = null;
+    this._acquisitionRequestId++;
+    this._state = { ...this._state, acquisitionDatesLoading: false };
 
     this._restoreBasemap();
     this._removeWaybackLayer();
@@ -168,6 +188,7 @@ export class EsriWaybackControl implements IControl {
     return {
       ...this._state,
       releases: [...this._state.releases],
+      acquisitionDates: { ...this._state.acquisitionDates },
     };
   }
 
@@ -182,6 +203,11 @@ export class EsriWaybackControl implements IControl {
       ...newState,
       releases: nextReleases,
     };
+
+    if (newState.localChangesOnly === false) {
+      this._acquisitionRequestId++;
+      this._state = { ...this._state, acquisitionDates: {}, acquisitionDatesLoading: false };
+    }
 
     if (selectedReleaseChanged) {
       this._applySelectedRelease();
@@ -362,11 +388,14 @@ export class EsriWaybackControl implements IControl {
       this._localChangesRequestId++;
       this._localChangesAbort?.abort();
       this._localChangesAbort = null;
+      this._acquisitionRequestId++;
       this._state = {
         ...this._state,
         localChanges: null,
         localChangesPoint: null,
         localChangesLoading: false,
+        acquisitionDates: {},
+        acquisitionDatesLoading: false,
       };
       this._renderContent();
       this._emit('localchangeschange');
@@ -384,11 +413,18 @@ export class EsriWaybackControl implements IControl {
     const zoom = Math.round(this._map.getZoom());
 
     const requestId = ++this._localChangesRequestId;
+    this._acquisitionRequestId++;
     this._localChangesAbort?.abort();
     const abortController = new AbortController();
     this._localChangesAbort = abortController;
 
-    this._state = { ...this._state, localChangesLoading: true, error: null };
+    this._state = {
+      ...this._state,
+      localChangesLoading: true,
+      acquisitionDates: {},
+      acquisitionDatesLoading: false,
+      error: null,
+    };
     this._renderContent();
     this._emit('statechange');
 
@@ -405,6 +441,7 @@ export class EsriWaybackControl implements IControl {
         localChanges,
         localChangesPoint: point,
         localChangesLoading: false,
+        acquisitionDatesLoading: localChanges.length > 0,
       };
 
       const selectionChanged = this._reconcileSelectionWithLocalChanges();
@@ -414,6 +451,7 @@ export class EsriWaybackControl implements IControl {
         this._emit('releasechange');
       }
       this._emit('statechange');
+      void this._loadAcquisitionDates(localChanges, point, zoom);
     } catch (error) {
       if (requestId !== this._localChangesRequestId || abortController.signal.aborted) {
         return;
@@ -427,6 +465,131 @@ export class EsriWaybackControl implements IControl {
           : 'Failed to find Wayback versions with local changes.',
       );
     }
+  }
+
+  /**
+   * Look up when each release's imagery was acquired at a point. Dates are
+   * published as they arrive, and the timeline is re-sorted once at the end so
+   * it does not reorder while the user is stepping through it.
+   *
+   * @param releases - Releases to look up.
+   * @param point - Location to query.
+   * @param zoom - Zoom level to query.
+   */
+  private async _loadAcquisitionDates(
+    releases: EsriWaybackRelease[],
+    point: EsriWaybackPoint,
+    zoom: number,
+  ): Promise<void> {
+    if (!releases.length) {
+      return;
+    }
+
+    const requestId = ++this._acquisitionRequestId;
+    const isCurrent = () => requestId === this._acquisitionRequestId;
+    // The selected release's date is the one on screen, so fetch it first, then
+    // work back from the newest.
+    const selectedNum = this._state.selectedRelease?.releaseNum;
+    const queue = getChronologicalWaybackItems(releases).reverse();
+    queue.sort(
+      (a, b) => Number(b.releaseNum === selectedNum) - Number(a.releaseNum === selectedNum),
+    );
+
+    const worker = async () => {
+      while (isCurrent()) {
+        const release = queue.shift();
+        if (!release) {
+          return;
+        }
+
+        const date = await this._getAcquisitionDate(release.releaseNum, point, zoom);
+        if (date === null || !isCurrent()) {
+          continue;
+        }
+
+        this._state = {
+          ...this._state,
+          acquisitionDates: { ...this._state.acquisitionDates, [release.releaseNum]: date },
+        };
+        this._refreshSummary();
+        this._emit('statechange');
+      }
+    };
+    await Promise.all(Array.from({ length: ACQUISITION_DATE_CONCURRENCY }, worker));
+
+    if (!isCurrent()) {
+      return;
+    }
+
+    this._state = { ...this._state, acquisitionDatesLoading: false };
+    this._refreshSlider();
+    this._emit('statechange');
+  }
+
+  /**
+   * Get one release's acquisition date, or `null` when it is unknown. Failed
+   * and stalled lookups also give `null`, but are not cached so they can retry.
+   */
+  private async _getAcquisitionDate(
+    releaseNum: number,
+    point: EsriWaybackPoint,
+    zoom: number,
+  ): Promise<number | null> {
+    // Five decimals is about a meter.
+    const key = [
+      releaseNum,
+      zoom,
+      point.longitude.toFixed(5),
+      point.latitude.toFixed(5),
+    ].join('/');
+    const cached = this._acquisitionDateCache.get(key);
+    if (cached !== undefined) {
+      return cached;
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const metadata = await Promise.race([
+        getMetadata(point, zoom, releaseNum) as Promise<WaybackMetadata | null>,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () => reject(new Error('Acquisition date lookup timed out.')),
+            ACQUISITION_DATE_TIMEOUT,
+          );
+        }),
+      ]);
+      const date = metadata?.date || null;
+      if (this._acquisitionDateCache.size >= ACQUISITION_DATE_CACHE_LIMIT) {
+        this._acquisitionDateCache.clear();
+      }
+      this._acquisitionDateCache.set(key, date);
+      return date;
+    } catch {
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /**
+   * Whether the timeline is ordered by acquisition date rather than release date.
+   */
+  private _isAcquisitionTimeline(): boolean {
+    return (
+      this._state.localChangesOnly &&
+      !this._state.acquisitionDatesLoading &&
+      Object.keys(this._state.acquisitionDates).length > 0
+    );
+  }
+
+  /**
+   * The releases on the timeline slider, in the order they are shown.
+   */
+  private _getTimelineReleases(): EsriWaybackRelease[] {
+    const releases = this._getActiveReleases();
+    return this._isAcquisitionTimeline()
+      ? sortWaybackItemsByAcquisitionDate(releases, this._state.acquisitionDates)
+      : getChronologicalWaybackItems(releases);
   }
 
   /**
@@ -794,6 +957,37 @@ export class EsriWaybackControl implements IControl {
     this._content.appendChild(this._createMetadataPanel());
   }
 
+  /**
+   * Redraw only the summary, leaving the slider and the text input alone so a
+   * background date lookup never interrupts the user.
+   */
+  private _refreshSummary(): void {
+    this._content
+      ?.querySelector('.esri-wayback-summary')
+      ?.replaceWith(this._createSelectedSummary());
+  }
+
+  /**
+   * Redraw only the timeline, keeping keyboard focus. Waits for the end of a
+   * drag, because replacing the slider would cancel it.
+   */
+  private _refreshSlider(): void {
+    const slider = this._content?.querySelector('.esri-wayback-slider');
+    if (!slider || this._sliderDragging) {
+      return;
+    }
+
+    const focusedLabel = slider.contains(document.activeElement)
+      ? document.activeElement?.getAttribute('aria-label')
+      : null;
+    const nextSlider = this._createTimeSlider();
+    slider.replaceWith(nextSlider);
+
+    if (focusedLabel) {
+      nextSlider.querySelector<HTMLElement>(`[aria-label="${focusedLabel}"]`)?.focus();
+    }
+  }
+
   private _createStatus(message: string, tone: 'neutral' | 'error' = 'neutral'): HTMLElement {
     const status = document.createElement('p');
     status.className = `esri-wayback-status esri-wayback-status-${tone}`;
@@ -807,17 +1001,27 @@ export class EsriWaybackControl implements IControl {
 
     const label = document.createElement('span');
     label.className = 'esri-wayback-summary-label';
-    label.textContent = 'Selected release';
+    const release = this._state.selectedRelease;
+    const acquisitionDate = release
+      ? this._state.acquisitionDates[release.releaseNum]
+      : undefined;
+    label.textContent = acquisitionDate ? 'Imagery acquired' : 'Selected release';
 
     const value = document.createElement('strong');
     value.className = 'esri-wayback-summary-value';
-    value.textContent = this._state.selectedRelease?.releaseDateLabel ?? 'None';
+    value.textContent = acquisitionDate
+      ? formatAcquisitionDate(acquisitionDate)
+      : (release?.releaseDateLabel ?? 'None');
 
     const detail = document.createElement('span');
     detail.className = 'esri-wayback-summary-detail';
-    detail.textContent = this._state.selectedRelease
-      ? `Release ${this._state.selectedRelease.releaseNum}`
-      : 'No release loaded';
+    if (!release) {
+      detail.textContent = 'No release loaded';
+    } else if (acquisitionDate) {
+      detail.textContent = `Released ${release.releaseDateLabel} (release ${release.releaseNum})`;
+    } else {
+      detail.textContent = `Release ${release.releaseNum}`;
+    }
 
     summary.append(label, value, detail);
     return summary;
@@ -855,6 +1059,7 @@ export class EsriWaybackControl implements IControl {
   private _createTimeSlider(): HTMLElement {
     const wrapper = document.createElement('section');
     wrapper.className = 'esri-wayback-slider';
+    this._sliderDragging = false;
 
     if (this._state.localChangesOnly && this._state.localChangesLoading) {
       wrapper.appendChild(this._createStatus('Finding versions with local changes...'));
@@ -871,21 +1076,39 @@ export class EsriWaybackControl implements IControl {
       return wrapper;
     }
 
-    const chronologicalReleases = getChronologicalWaybackItems(activeReleases);
-    const selectedIndex = getReleaseSliderIndex(activeReleases, this._state.selectedRelease);
-    const oldestRelease = chronologicalReleases[0];
-    const newestRelease = chronologicalReleases[chronologicalReleases.length - 1];
+    const byAcquisition = this._isAcquisitionTimeline();
+    const timelineReleases = this._getTimelineReleases();
+    const lastIndex = timelineReleases.length - 1;
+    const foundIndex = timelineReleases.findIndex(
+      (release) => release.releaseNum === this._state.selectedRelease?.releaseNum,
+    );
+    const selectedIndex = foundIndex >= 0 ? foundIndex : lastIndex;
+    // Select from the order this slider was drawn with, which can differ from
+    // the current one if the dates finish loading mid-drag.
+    const selectIndex = (index: number) => {
+      const release = timelineReleases[Math.min(Math.max(Math.round(index), 0), lastIndex)];
+      if (release) {
+        this.selectRelease(release.releaseNum);
+      }
+    };
+    const getDateLabel = (release: EsriWaybackRelease) => {
+      if (!byAcquisition) {
+        return release.releaseDateLabel;
+      }
+      const date = this._state.acquisitionDates[release.releaseNum];
+      return date ? formatAcquisitionDate(date) : `${release.releaseDateLabel} (released)`;
+    };
 
     const labelRow = document.createElement('div');
     labelRow.className = 'esri-wayback-slider-label-row';
 
     const label = document.createElement('span');
     label.className = 'esri-wayback-label';
-    label.textContent = 'Release timeline';
+    label.textContent = byAcquisition ? 'Acquisition timeline' : 'Release timeline';
 
     const count = document.createElement('span');
     count.className = 'esri-wayback-release-count';
-    count.textContent = `${selectedIndex + 1} of ${chronologicalReleases.length}`;
+    count.textContent = `${selectedIndex + 1} of ${timelineReleases.length}`;
 
     labelRow.append(label, count);
 
@@ -893,36 +1116,62 @@ export class EsriWaybackControl implements IControl {
     slider.className = 'esri-wayback-range';
     slider.type = 'range';
     slider.min = '0';
-    slider.max = `${chronologicalReleases.length - 1}`;
+    slider.max = `${lastIndex}`;
     slider.step = '1';
     slider.value = `${selectedIndex}`;
     slider.setAttribute('aria-label', 'Select Wayback release by date');
+    slider.setAttribute('aria-valuetext', getDateLabel(timelineReleases[selectedIndex]));
     slider.addEventListener('change', () => {
-      this._selectReleaseBySliderIndex(Number(slider.value));
+      this._sliderDragging = false;
+      selectIndex(Number(slider.value));
+    });
+    slider.addEventListener('pointerdown', () => {
+      this._sliderDragging = true;
+      const endDrag = () => {
+        window.removeEventListener('pointerup', endDrag, true);
+        window.removeEventListener('pointercancel', endDrag, true);
+        // Let the `change` event of this drag run first.
+        setTimeout(() => {
+          if (this._sliderDragging && slider.isConnected) {
+            this._sliderDragging = false;
+            this._refreshSlider();
+          }
+        });
+      };
+      window.addEventListener('pointerup', endDrag, true);
+      window.addEventListener('pointercancel', endDrag, true);
     });
 
     const endpoints = document.createElement('div');
     endpoints.className = 'esri-wayback-slider-endpoints';
 
     const oldest = document.createElement('span');
-    oldest.textContent = oldestRelease?.releaseDateLabel ?? '';
+    oldest.textContent = getDateLabel(timelineReleases[0]);
 
     const newest = document.createElement('span');
-    newest.textContent = newestRelease?.releaseDateLabel ?? '';
+    newest.textContent = getDateLabel(timelineReleases[lastIndex]);
 
     endpoints.append(oldest, newest);
 
     const controls = document.createElement('div');
     controls.className = 'esri-wayback-slider-controls';
 
-    const olderButton = this._createSliderButton('Older release', '<', selectedIndex - 1);
+    const olderButton = this._createSliderButton('Older release', '<', () =>
+      selectIndex(selectedIndex - 1),
+    );
     olderButton.disabled = selectedIndex <= 0;
 
-    const newerButton = this._createSliderButton('Newer release', '>', selectedIndex + 1);
-    newerButton.disabled = selectedIndex >= chronologicalReleases.length - 1;
+    const newerButton = this._createSliderButton('Newer release', '>', () =>
+      selectIndex(selectedIndex + 1),
+    );
+    newerButton.disabled = selectedIndex >= lastIndex;
 
     controls.append(olderButton, newerButton);
     wrapper.append(labelRow, slider, endpoints, controls);
+
+    if (this._state.acquisitionDatesLoading) {
+      wrapper.appendChild(this._createStatus('Looking up acquisition dates...'));
+    }
 
     return wrapper;
   }
@@ -930,23 +1179,15 @@ export class EsriWaybackControl implements IControl {
   private _createSliderButton(
     ariaLabel: string,
     text: string,
-    targetIndex: number,
+    onClick: () => void,
   ): HTMLButtonElement {
     const button = document.createElement('button');
     button.className = 'esri-wayback-slider-button';
     button.type = 'button';
     button.textContent = text;
     button.setAttribute('aria-label', ariaLabel);
-    button.addEventListener('click', () => this._selectReleaseBySliderIndex(targetIndex));
+    button.addEventListener('click', onClick);
     return button;
-  }
-
-  private _selectReleaseBySliderIndex(sliderIndex: number): void {
-    const release = getReleaseBySliderIndex(this._getActiveReleases(), sliderIndex);
-
-    if (release) {
-      this.selectRelease(release.releaseNum);
-    }
   }
 
   private _createPersistentLayerForm(): HTMLElement {
@@ -1088,6 +1329,12 @@ export class EsriWaybackControl implements IControl {
       };
       this._map?.on('click', this._mapClickHandler);
     }
+
+    // Stop looking up dates for the old location right away; `moveend` starts over.
+    this._mapMoveStartHandler = () => {
+      this._acquisitionRequestId++;
+    };
+    this._map?.on('movestart', this._mapMoveStartHandler);
 
     this._mapMoveEndHandler = debounce(() => {
       if (this._state.localChangesOnly) {

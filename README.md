@@ -16,6 +16,7 @@ A MapLibre GL JS control for visualizing Esri World Imagery Wayback releases wit
 - Basemap replacement behavior that keeps symbol layers visible as labels.
 - Add the selected Wayback image as a persistent raster layer with an optional before-layer ID.
 - "Only versions with local changes" filter that limits the timeline to the releases that actually changed at the current map center and zoom (mirrors Esri's option), refreshing as the map moves.
+- Acquisition dates: the local-changes timeline is labeled and sorted by when the imagery was captured, not when Esri released it.
 - Click-to-query imagery metadata for the selected release and location.
 - TypeScript types, Vite library build, and React wrapper.
 
@@ -159,6 +160,20 @@ imagery changes at the current map center and zoom (computed with
 `@esri/wayback-core`'s change detection), and it refreshes automatically as the
 map moves. Listen for `localchangeschange` (or use the React
 `onLocalChangesChange` prop) to react to the recomputed set.
+
+#### Acquisition dates
+
+A Wayback release can contain imagery captured months or years earlier, and a
+newer release can even show older imagery. With `localChangesOnly` enabled, the
+control looks up when each version's imagery was acquired at the map center.
+The timeline stays in release order while the dates load, then switches to
+acquisition order. A version whose date is unknown keeps its release date,
+marked "(released)". If no dates are
+known, the timeline stays in release order.
+
+Dates are for the map center, so other parts of the view may differ. They are
+available as `acquisitionDates` (UTC timestamps keyed by release number) and
+`acquisitionDatesLoading` in `getState()`, and `statechange` fires as they arrive.
 
 ### EsriWaybackControlReact
 
